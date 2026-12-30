@@ -214,7 +214,8 @@ def _clean(name: str, show_title: str | None) -> str:
 def parse_episode(filename: str, show_title: str | None = None) -> EpisodeGuess:
     """Parse the episode (and optional season) out of one filename.
 
-    Priority: ``SxxEyy`` > ``Eyy`` > ``第x集/话`` > bare number.
+    Priority: ``SxxEyy`` > ``Eyy`` / ``第x集/话`` / ``#NN`` >
+    bracketed ``[NN]`` > bare number.
     Anything ambiguous returns ``episode=None`` — never a 01 fallback.
     """
     stem = strip_lang_suffix(filename)
@@ -263,13 +264,19 @@ def parse_episode(filename: str, show_title: str | None = None) -> EpisodeGuess:
                     season = "一二三四五六七八九十".index(m.group(1)) + 1
                     cleaned = re.sub(r"第[一二三四五六七八九十]季", " ", cleaned)
 
-    # 2. Eyy alone / EPyy / 第x集 / 第x话
+    # 2. Eyy alone / EPyy / 第x集 / 第x话 / #NN (BD rips:
+    # "[Magic-Raws] アオのハコ #01「...」" — without this the file
+    # looks unnumbered and gap-fill appends it after the last
+    # episode present, however wrong that is)
     m = re.search(r"(?i)\bE(?:P|p)?\s*(\d{1,3})\b", cleaned)
     if m:
         return EpisodeGuess(int(m.group(1)), season, "high", "Eyy")
     m = re.search(r"第\s*(\d{1,3})\s*[集话話]", cleaned)
     if m:
         return EpisodeGuess(int(m.group(1)), season, "high", "第x集")
+    m = re.search(r"#\s*(\d{1,3})(?!\d)", cleaned)
+    if m:
+        return EpisodeGuess(int(m.group(1)), season, "high", "#NN")
 
     # 2b. Bracketed episode [01] — remembered before _clean stripped
     # it.  Runs before the bare-number step so "[Medalist][01]"
