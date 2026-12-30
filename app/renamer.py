@@ -431,3 +431,140 @@ def _rename_group(season_dir: str, show_title: str, files: list[str],
         # Remember fingerprint -> episode so a re-scan reuses this
         # mapping instead of re-guessing (gap-fill stays stable).
         known[fingerprint] = episode
+
+
+# -- movies ------------------------------------------------------------
+# One folder per movie.  A video that is clearly not the movie
+# itself (sample / trailer / extras) never counts as the movie and
+# is left alone.  Narrower than looks_like_non_episode: "special"
+# / "op" / "ed" are anime-episode concepts, and a film can
+# legitimately carry those words in its title.
+_NON_MOVIE_TOKENS = {"sample", "trailer", "preview", "teaser",
+                     "extra", "extras"}
+_NON_MOVIE_SUBSTRINGS = ("预告", "花絮", "特典", "前瞻", "宣传", "先行")
+_PART_RE = re.compile(
+    r"(?i)(?:^|[\s\-_\.])(?:cd|part|disc|disk|pt)\s*[-_.]?\s*(\d{1,2})"
+    r"(?:$|[\s\-_\.])")
+
+
+def _is_movie_video(filename: str) -> bool:
+    """A video that could be the movie itself."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in VIDEO_EXTS:
+        return False
+    tokens = [t.lower() for t in
+              re.split(r"[\s\-_\.\[\]\(\)]+", base_name(filename)) if t]
+    if any(t in _NON_MOVIE_TOKENS for t in tokens):
+        return False
+    lowered = filename.lower()
+    return not any(s in lowered for s in _NON_MOVIE_SUBSTRINGS)
+
+
+def _part_number(filename: str) -> int | None:
+    """``cd1`` / ``part2`` / ``disc-1`` -> 1 / 2 / 1, else None."""
+    m = _PART_RE.search(base_name(filename))
+    return int(m.group(1)) if m else None
+
+
+def rename_movie_folder(movie_dir: str, title: str, year: int | None,
+                        dry_run: bool = False,
+                        stable_files: set[str] | None = None
+                        ) -> RenameResult:
+    """Rename the movie + subtitles in one movie folder.
+
+    The common case is one video (plus subtitles): everything
+    renames to ``Title (Year)`` (the TMDB title + year from
+    movie.nfo), subtitles keeping their language suffix.
+    Sample / trailer / extras videos are left alone.  Several
+    real videos rename only when every one carries a distinct
+    part marker (``cd1`` / ``part2`` ...) -> ``Title (Year) -
+    partN``, subtitles following their base-name group;
+    otherwise nothing is renamed and the folder is pending —
+    orz never guesses which file is the movie.  Nothing is ever
+    overwritten: a target that already exists pends that file.
+    Files already at their target name are skipped, so a
+    subtitle arriving after the video still gets renamed.
+    """
+    result = RenameResult()
+    base = _sanitize(f"{title} ({year})" if year else title)
+    groups = group_files(movie_dir)
+    media = [f for files in groups.values() for f in files]
+    videos = sorted(f for f in media if _is_movie_video(f))
+    if not videos:
+        result.skipped = media
+        return result
+
+    def _target(filename: str, target_base: str) -> str:
+        ext = filename.rsplit(".", 1)[-1] if "." in filename else ""
+        if ext.lower() in SUBTITLE_EXTS:
+            return target_base + lang_suffix(filename) + "." + ext
+        return target_base + "." + ext
+
+    # filename -> new name, for every file that would move.
+    targets: dict[str, str] = {}
+    if len(videos) == 1:
+        for f in media:
+            ext = f.rsplit(".", 1)[-1].lower() if "." in f else ""
+            if f == videos[0] or ext in SUBTITLE_EXTS:
+                targets[f] = _target(f, base)
+    else:
+        parts = {f: _part_number(f) for f in videos}
+        if (any(n is None for n in parts.values())
+                or len(set(parts.values())) != len(videos)):
+            result.pending.append({
+                "file": videos[0],
+                "reason": f"{len(videos)} videos with no distinct "
+                          "part markers (cd1/part2/...), not guessing "
+                          "which is the movie — left alone"})
+            result.skipped = [f for f in media if f != videos[0]]
+            return result
+        for files in groups.values():
+            group_videos = [f for f in files if f in parts]
+            if not group_videos:
+                # Subtitles with no video group: which part are
+                # they for?  Do not guess.
+                for f in files:
+                    result.pending.append({
+                        "file": f,
+                        "reason": "subtitle with no matching video "
+                                  "part — left alone"})
+                continue
+            part_base = f"{base} - part{parts[group_videos[0]]}"
+            for f in files:
+                ext = f.rsplit(".", 1)[-1].lower() if "." in f else ""
+                if f in parts or ext in SUBTITLE_EXTS:
+                    targets[f] = _target(f, part_base)
+
+    # A file still being copied holds the whole folder back (the
+    # watcher retries after another stability window).
+    if stable_files is not None:
+        unstable = [f for f, new in targets.items()
+                    if new != f and f not in stable_files]
+        if unstable:
+            result.pending.append({
+                "file": unstable[0],
+                "reason": "file still copying/moving (size not stable "
+                          "yet), will retry next scan"})
+            result.skipped = [f for f in media if f != unstable[0]]
+            return result
+
+    planned: set[str] = set()
+    for f in sorted(targets):
+        new = targets[f]
+        if new == f:
+            result.skipped.append(f)
+            continue
+        if new in planned or os.path.exists(os.path.join(movie_dir, new)):
+            result.pending.append({
+                "file": f,
+                "reason": f"target {new} already exists "
+                          "(collision, not overwriting)"})
+            continue
+        planned.add(new)
+        if not dry_run:
+            os.rename(os.path.join(movie_dir, f),
+                      os.path.join(movie_dir, new))
+        result.renamed.append((f, new))
+        log.info("Renaming: %s -> %s", f, new)
+    result.skipped.extend(f for f in media if f not in targets)
+    return result

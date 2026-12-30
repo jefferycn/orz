@@ -18,11 +18,15 @@ BASE_URL = "https://api.themoviedb.org/3"
 CACHE_TTL = 86400  # same 24 h as the old Symfony cache
 
 
-def find_exact_match(results: list[dict], title: str, year: int | None) -> dict | None:
+def find_exact_match(results: list[dict], title: str, year: int | None,
+                     name_keys: tuple[str, ...] = ("name", "original_name"),
+                     date_key: str = "first_air_date") -> dict | None:
     """Pick the TMDB result matching name (+ year).
 
-    Each result is checked against its own ``first_air_date``.
-    Name matches ``name`` or ``original_name`` (case-insensitive).
+    Each result is checked against its own date.  Name matches
+    any of ``name_keys`` (case-insensitive): ``name`` /
+    ``original_name`` for TV, ``title`` / ``original_title`` for
+    movies (``date_key`` is ``first_air_date`` / ``release_date``).
     If no result matches both name and year, fall back to the first
     result matching the year alone; otherwise None (never a blind
     ``results[0]``).
@@ -32,13 +36,12 @@ def find_exact_match(results: list[dict], title: str, year: int | None) -> dict 
     title_l = title.strip().lower()
 
     def _year_of(r: dict) -> int | None:
-        d = (r.get("first_air_date") or "")[:4]
+        d = (r.get(date_key) or "")[:4]
         return int(d) if d.isdigit() else None
 
     def _name_ok(r: dict) -> bool:
         return title_l in {
-            (r.get("name") or "").strip().lower(),
-            (r.get("original_name") or "").strip().lower(),
+            (r.get(k) or "").strip().lower() for k in name_keys
         }
 
     for r in results:
@@ -97,6 +100,18 @@ class TmdbClient:
 
     def get_tvshow(self, show_id: int) -> dict:
         return self._get(f"/tv/{show_id}")
+
+    # -- movies --------------------------------------------------------
+    def search_movie(self, query: str) -> list[dict]:
+        return self._get("/search/movie", {"query": query}).get("results", [])
+
+    def find_movie(self, title: str, year: int | None) -> dict | None:
+        return find_exact_match(self.search_movie(title), title, year,
+                                name_keys=("title", "original_title"),
+                                date_key="release_date")
+
+    def get_movie(self, movie_id: int) -> dict:
+        return self._get(f"/movie/{movie_id}")
 
     def get_season(self, show_id: int, season_number: int) -> dict:
         return self._get(f"/tv/{show_id}/season/{season_number}")

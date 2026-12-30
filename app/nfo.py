@@ -1,4 +1,5 @@
-"""tvshow.nfo read/write (Kodi/Jellyfin format, same fields as the PHP)."""
+"""tvshow.nfo / movie.nfo read/write (Kodi/Jellyfin format, same
+fields as the PHP)."""
 from __future__ import annotations
 
 import logging
@@ -180,24 +181,14 @@ def generate_nfo(show: dict, show_dir: str) -> str:
     return path
 
 
-def read_nfo(show_dir: str) -> dict | None:
-    """``{"tmdbid": int, "title": str}`` or None when no/invalid nfo.
+def _read_tmdbid(root: ET.Element) -> int | None:
+    """TMDB id from an nfo root, in any of the forms writers use.
 
-    The TMDB id is read from ``<tmdbid>`` (what orz and the old PHP
-    write), falling back to ``<tmdb>`` and ``<uniqueid type="tmdb">``
-    — the forms Jellyfin/Kodi write.  A file with no TMDB id at all
-    (e.g. only a TVDB ``<id>``) is unusable to orz: it returns None
-    even though the file exists, so the caller can tell the user to
-    run ``refresh`` once instead of silently treating the show as
-    new and overwriting their nfo.
+    ``<tmdbid>`` (what orz and the old PHP write), falling back to
+    ``<tmdb>`` and ``<uniqueid type="tmdb">`` — the forms
+    Jellyfin/Kodi write.  None when there is no usable id (e.g.
+    only a TVDB ``<id>``).
     """
-    path = nfo_path(show_dir)
-    if not os.path.exists(path):
-        return None
-    try:
-        root = ET.parse(path).getroot()
-    except ET.ParseError:
-        return None
     tmdbid = root.findtext("tmdbid")
     if tmdbid is None:
         tmdbid = root.findtext("tmdb")
@@ -206,13 +197,87 @@ def read_nfo(show_dir: str) -> dict | None:
             if el.get("type") == "tmdb":
                 tmdbid = el.text
                 break
-    title = root.findtext("title")
     if tmdbid is None:
         return None
     tmdbid = tmdbid.strip()
-    if not tmdbid.isdigit():
+    return int(tmdbid) if tmdbid.isdigit() else None
+
+
+def read_nfo(show_dir: str) -> dict | None:
+    """``{"tmdbid": int, "title": str}`` or None when no/invalid nfo.
+
+    A file with no TMDB id at all is unusable to orz: it returns
+    None even though the file exists, so the caller can tell the
+    user to run ``refresh`` once instead of silently treating the
+    show as new and overwriting their nfo.
+    """
+    path = nfo_path(show_dir)
+    if not os.path.exists(path):
         return None
-    return {"tmdbid": int(tmdbid), "title": (title or "").strip()}
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return None
+    tmdbid = _read_tmdbid(root)
+    if tmdbid is None:
+        return None
+    title = root.findtext("title")
+    return {"tmdbid": tmdbid, "title": (title or "").strip()}
+
+
+def movie_nfo_path(movie_dir: str) -> str:
+    return os.path.join(movie_dir, "movie.nfo")
+
+
+def generate_movie_nfo(movie: dict, movie_dir: str) -> str:
+    """Write movie.nfo from a TMDB ``/movie/{id}`` (or search) payload."""
+    release = movie.get("release_date") or ""
+    root = ET.Element("movie")
+    fields = [
+        ("title", movie.get("title", "")),
+        ("originaltitle", movie.get("original_title", "")),
+        ("tmdbid", str(movie.get("id", ""))),
+        ("plot", movie.get("overview", "")),
+        ("rating", str(movie.get("vote_average", ""))),
+        ("votes", str(movie.get("vote_count", ""))),
+        ("year", release[:4]),
+        ("premiered", release),
+    ]
+    for tag, value in fields:
+        el = ET.SubElement(root, tag)
+        el.text = value
+    tree = ET.ElementTree(root)
+    ET.indent(tree, space="  ")
+    path = movie_nfo_path(movie_dir)
+    tree.write(path, encoding="utf-8", xml_declaration=True)
+    return path
+
+
+def read_movie_nfo(movie_dir: str) -> dict | None:
+    """``{"tmdbid", "title", "year"}`` or None when no/invalid nfo.
+
+    Unlike a show, a movie's rename target comes from the nfo
+    itself (``Title (Year)``), so a usable nfo needs a TMDB id
+    *and* a title.  ``year`` comes from ``<year>``, falling back
+    to ``<premiered>``; it may be None (the rename then omits the
+    year suffix).
+    """
+    path = movie_nfo_path(movie_dir)
+    if not os.path.exists(path):
+        return None
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return None
+    tmdbid = _read_tmdbid(root)
+    title = (root.findtext("title") or "").strip()
+    if tmdbid is None or not title:
+        return None
+    year_text = (root.findtext("year") or "").strip()
+    if not year_text.isdigit():
+        year_text = (root.findtext("premiered") or "").strip()[:4]
+    year = int(year_text) if year_text.isdigit() else None
+    return {"tmdbid": tmdbid, "title": title, "year": year}
 
 
 def generate_season_folders(show: dict, show_dir: str) -> list[str]:

@@ -11,9 +11,15 @@ services:
       # .env 里没有时回落到下面的默认值；冒号右边是容器内路径，别改。
       - "${NAS_TV_DIR:-/volume1/TV show}:/media/TV show"
       - "${NAS_ANIME_DIR:-/volume1/Anime}:/media/Anime"
+      # 电影目录：一部电影一个文件夹，文件夹名按 TMDB 电影名命名
+      # （如「流浪地球 (2019)」）。在 .env 里把 NAS_MOVIE_DIR 改成
+      # 你的电影目录；不想要电影监控就删掉这行挂载和下面的
+      # ORZ_MOVIE_DIRS。
+      - "${NAS_MOVIE_DIR:-/volume1/Movie}:/media/Movie"
     environment:
       TMDB_API_KEY: ${TMDB_API_KEY:?请在 .env 里设置 TMDB_API_KEY}
       TMDB_LANGUAGE: zh-CN
       # 监控目录用逗号分隔，带空格的路径不用转义，整个值加引号即可
       ORZ_WATCH_DIRS: "/media/TV show,/media/Anime"
+      ORZ_MOVIE_DIRS: "/media/Movie"
       # ORZ_STABLE_SECONDS: "5"        # 文件大小不变几秒后才改名，默认 5

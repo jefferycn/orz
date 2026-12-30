@@ -1,6 +1,6 @@
-# orz 2.7
+# orz 2.9
 
-Jellyfin 剧集自动改名：监控 NAS 上的 TV series / Anime 目录，新建剧集文件夹时查 TMDB 写 `tvshow.nfo`、建季文件夹；视频和字幕移入季文件夹后自动按规则改名。Python 3.12 重写（原版是 PHP），只用标准库。
+Jellyfin 剧集 / 电影自动改名：监控 NAS 上的 TV series / Anime 目录，新建剧集文件夹时查 TMDB 写 `tvshow.nfo`、建季文件夹；视频和字幕移入季文件夹后自动按规则改名。电影目录（一部电影一个文件夹）同理：按文件夹名查 TMDB 电影、写 `movie.nfo`，视频和字幕改成 `片名 (年份)`。Python 3.12 重写（原版是 PHP），只用标准库。
 
 ## 平时不用敲命令
 
@@ -31,12 +31,22 @@ docker compose up -d --build
 
 `tvshow.nfo` 里的 TMDB 编号，orz 认三种写法：`<tmdbid>`（orz 和旧版 PHP 写的）、`<tmdb>` 和 `<uniqueid type="tmdb">`（Jellyfin/Kodi 写的）。如果 nfo 里完全没有 TMDB 编号（比如只有 TVDB 的 `<id>`），文件就算存在也读不出来：日志会报一条 warning（每小时每部剧只报一次，不会每个季文件夹、每轮都刷），说清原因并让你对这部剧跑一次 `orz refresh` 重建 nfo——不会擅自覆盖你原来的 nfo。
 
+### 电影目录（v2.9.0）
+
+电影跟剧集同理，一部电影一个文件夹，文件夹名按 TMDB 电影名命名（如 `流浪地球 (2019)`）。在 `.env` 里把 `NAS_MOVIE_DIR` 改成你的电影目录（compose 默认挂到 `/media/Movie` 并监控它；不想要电影监控就删掉 compose 里的挂载和 `ORZ_MOVIE_DIRS`）：
+
+- 新建电影文件夹（或往里面移文件）→ 按文件夹名查 TMDB 电影，写 `movie.nfo`，视频和字幕改成 `片名 (年份).mkv` / `片名 (年份).zh.srt`，字幕语言后缀保留。片名和年份取 TMDB 的（语言同 `TMDB_LANGUAGE`），文件夹本身不改名。
+- 改名脱机完成：只读本地 `movie.nfo`。已有 `movie.nfo` 的文件夹（Jellyfin 写的也认，编号三种写法同上）直接按 nfo 改名，不调 TMDB。
+- `sample` / 预告 / 花絮 / 特典这类视频不算正片，不动。多个正片视频只在每个都带分段标记（`cd1` / `part2` 等）时才改成 `片名 (年份) - part1` / `part2`，字幕跟各自的组走；没有标记就不猜哪个是正片，记 pending、全部不动。目标名已存在绝不覆盖。
+- 跟剧集一样是纯事件驱动：已有的电影文件夹在启动时不动，有新事件（移入文件、改名文件夹）才处理；没改动的文件夹快照跳过。容器停机期间移入的，跑一次 `orz scan` 补上。
+
 ## 命令行只是测试和排错用
 
 ```shell
 docker exec orz python3 orz.py create "/media/anime/罗梅莉亚战记 (2026)"
+docker exec orz python3 orz.py create --movie "/media/Movie/流浪地球 (2019)"  # 电影：查 TMDB 写 movie.nfo
 docker exec orz python3 orz.py refresh "/media/anime/罗梅莉亚战记 (2026)"  # 出了新季 / 集名变了 / 缓存丢了
-docker exec orz python3 orz.py folder "/media/anime/罗梅莉亚战记 (2026)/Season 01"  # 手动改一季（脱机）
+docker exec orz python3 orz.py folder "/media/anime/罗梅莉亚战记 (2026)/Season 01"  # 手动改一季（脱机）；电影文件夹同理，自动认 movie.nfo
 docker exec orz python3 orz.py dry-run "/media/anime/罗梅莉亚战记 (2026)/Season 01"  # 只看会怎么改，不动文件
 docker exec orz python3 orz.py scan     # 手动跑一轮：补上容器停机期间移入的文件
 ```
@@ -103,7 +113,9 @@ TMDB 有时会把两季并在一季里列（青之箱：TMDB S1 列了 37 集，
 | `TMDB_LANGUAGE` | `zh-CN` | 集名语言 |
 | `NAS_TV_DIR` | `/volume1/TV show` | NAS 本地电视剧目录（compose 挂载的冒号左边）；`.env` 里没有时用默认值 |
 | `NAS_ANIME_DIR` | `/volume1/Anime` | NAS 本地动画目录，同上 |
-| `ORZ_WATCH_DIRS` | `/media/anime,/media/tv-series` | 监控目录，逗号分隔；带空格的路径不用转义，整个值加引号，如 `"/media/TV show,/media/Anime"`。程序内部用 `os.path` 处理路径、不拼 shell 命令，所以空格不会断开路径 |
+| `NAS_MOVIE_DIR` | `/volume1/Movie` | NAS 本地电影目录，同上；一部电影一个文件夹 |
+| `ORZ_WATCH_DIRS` | `/media/anime,/media/tv-series` | 剧集监控目录，逗号分隔；带空格的路径不用转义，整个值加引号，如 `"/media/TV show,/media/Anime"`。程序内部用 `os.path` 处理路径、不拼 shell 命令，所以空格不会断开路径 |
+| `ORZ_MOVIE_DIRS` | 空（关） | 电影监控目录，逗号分隔；compose 默认 `/media/Movie` |
 | `ORZ_STABLE_SECONDS` | `5` | 文件大小不变几秒后才改名 |
 
 ## 出了问题怎么恢复

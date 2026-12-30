@@ -33,6 +33,12 @@ How it works
 * New show folder (``Name (Year)`` without ``tvshow.nfo``) ->
   ``create`` (TMDB lookup, writes nfo + season folders +
   ``.orz/episodes.json``).
+* Movie roots (``ORZ_MOVIE_DIRS``, one folder per movie) work the
+  same way: a new ``Name (Year)`` folder is matched against TMDB
+  movies by folder name, ``movie.nfo`` is written, and the video
+  + subtitles inside rename to ``Title (Year)``.  Existing movie
+  folders are not touched until an event marks them dirty, and
+  renames then read only the local ``movie.nfo``.
 * Season folder -> rename, **offline**: only the local
   ``tvshow.nfo`` and ``.orz/episodes.json`` are read; TMDB is
   never called here — except once, lazily: if the episode cache
@@ -65,12 +71,14 @@ from .inotify import (
     IN_Q_OVERFLOW, Inotify, max_queued_events,
 )
 from .mapper import EpisodeMapper, load_override
-from .nfo import (generate_nfo, generate_season_folders, nfo_path,
-                  normalize_season_dir, normalize_season_folders, read_nfo)
+from .nfo import (generate_movie_nfo, generate_nfo, generate_season_folders,
+                  movie_nfo_path, nfo_path, normalize_season_dir,
+                  normalize_season_folders, read_movie_nfo, read_nfo)
 from .parser import (
     is_already_named, parse_folder_name, season_number_from_folder,
 )
-from .renamer import RenameResult, group_files, rename_season_folder
+from .renamer import (RenameResult, group_files, rename_movie_folder,
+                      rename_season_folder)
 from .tmdb import TmdbClient
 
 log = logging.getLogger("orz.watcher")
@@ -392,14 +400,119 @@ def process_season_folder(season_dir: str, dry_run: bool = False,
     return result
 
 
+def create_movie(movie_dir: str, client: TmdbClient,
+                 dry_run: bool = False) -> bool:
+    """TMDB lookup for a new movie folder; write movie.nfo.
+
+    The folder name is the query (``Title (Year)``), exactly like
+    a show folder.  The folder itself is never renamed.
+    """
+    name = os.path.basename(movie_dir.rstrip("/"))
+    if not _looks_like_show_dir(name):
+        log.debug("Ignoring %s: not a movie folder", movie_dir)
+        return False
+    title, year = parse_folder_name(name)
+    if not title or title.startswith("."):
+        log.info("Ignoring %s: no title", movie_dir)
+        return False
+    movie = client.find_movie(title, year)
+    if not movie:
+        log.warning("No TMDB movie match for %s (%s)", title, year)
+        return False
+    log.info("Matched movie %s (%s) -> TMDB %s (id %s)", title, year,
+             movie.get("title"), movie.get("id"))
+    if dry_run:
+        return True
+    generate_movie_nfo(client.get_movie(movie["id"]), movie_dir)
+    return True
+
+
+def refresh_movie(movie_dir: str, client: TmdbClient,
+                  dry_run: bool = False) -> bool:
+    """Re-fetch a movie from TMDB; rewrite movie.nfo."""
+    title, year = parse_folder_name(os.path.basename(movie_dir.rstrip("/")))
+    movie = client.find_movie(title, year)
+    if not movie:
+        log.warning("No TMDB movie match for %s (%s)", title, year)
+        return False
+    if dry_run:
+        log.info("Would refresh movie %s -> TMDB %s (id %s)", title,
+                 movie.get("title"), movie.get("id"))
+        return True
+    generate_movie_nfo(client.get_movie(movie["id"]), movie_dir)
+    log.info("Refreshed movie %s (TMDB id %s)", title, movie["id"])
+    return True
+
+
+def process_movie_folder(movie_dir: str, dry_run: bool = False,
+                         stable_files: set[str] | None = None,
+                         client: TmdbClient | None = None):
+    """Rename files in one movie folder to ``Title (Year)``.
+
+    Offline when movie.nfo is usable (title + year come from the
+    nfo).  Without an nfo, a supplied client creates it from TMDB
+    once — the folder name is the query, same as shows — and
+    renaming continues in the same pass; a failed lookup cools
+    down like the episode-cache lazy refresh, so an unmatched
+    folder does not hit the API on every file event.  Without a
+    client (the ``folder`` command) files are left untouched.
+    """
+    nfo = read_movie_nfo(movie_dir)
+    if nfo is None:
+        if os.path.exists(movie_nfo_path(movie_dir)):
+            # Exists but unusable (no TMDB id/title, or not valid
+            # XML): say so with the remedy, throttled like the
+            # tvshow.nfo warning.
+            now = time.monotonic()
+            last = _BAD_NFO_LAST_LOG.get(movie_dir)
+            if last is None or now - last >= _BAD_NFO_THROTTLE:
+                _BAD_NFO_LAST_LOG[movie_dir] = now
+                log.warning(
+                    "movie.nfo in %s has no TMDB id/title (or is not "
+                    "valid XML), skipping — run `orz refresh --movie "
+                    "%s` once to rebuild it from TMDB",
+                    movie_dir, movie_dir)
+            return None
+        if client is None:
+            log.info("No movie.nfo in %s, skipping (run `orz create "
+                     "--movie %s` once)", movie_dir, movie_dir)
+            return None
+        now = time.monotonic()
+        last = _LAST_LAZY_REFRESH.get(movie_dir)
+        if last is not None and now - last < _LAZY_REFRESH_COOLDOWN:
+            log.info("Movie lookup for %s cooling down, leaving "
+                     "files untouched", movie_dir)
+            return None
+        _LAST_LAZY_REFRESH[movie_dir] = now
+        if not create_movie(movie_dir, client, dry_run=dry_run):
+            return None
+        nfo = read_movie_nfo(movie_dir)
+        if nfo is None:
+            # Dry-run create writes nothing; nothing more to do.
+            return None
+    result = rename_movie_folder(movie_dir, nfo["title"], nfo["year"],
+                                 dry_run=dry_run,
+                                 stable_files=stable_files)
+    for old, new in result.renamed:
+        log.info("Renamed %s -> %s", os.path.join(movie_dir, old), new)
+    for p in result.pending:
+        log.warning("Pending %s: %s", p["file"], p["reason"])
+    if not result.renamed and not result.pending and result.skipped:
+        log.info("Skipping %s: all %d file(s) already organised",
+                 movie_dir, len(result.skipped))
+    return result
+
+
 class Watcher:
     """Stateful polling loop: directory snapshots + per-file stability."""
 
     def __init__(self, client: TmdbClient, roots: list[str] | None = None,
                  stable_seconds: float = DEFAULT_STABLE_SECONDS,
-                 dry_run: bool = False):
+                 dry_run: bool = False,
+                 movie_roots: list[str] | None = None):
         self.client = client
-        self.roots = roots or DEFAULT_ROOTS
+        self.roots = DEFAULT_ROOTS if roots is None else roots
+        self.movie_roots = [r.rstrip("/") for r in (movie_roots or [])]
         self.stable_seconds = stable_seconds
         self.dry_run = dry_run
         self.dir_snaps: dict[str, tuple] = {}
@@ -505,6 +618,28 @@ class Watcher:
                     # the next scan must see it again).
                     if result is not None and not _has_still_copying(result):
                         _record_snapshot(show_dir, season_dir)
+        # Movie roots: one folder per movie.  Same rules as shows —
+        # snapshot gating (unchanged folders are not opened) and
+        # file stability; a folder without movie.nfo is matched
+        # against TMDB and renamed in the same pass.
+        for root in self.movie_roots:
+            if not os.path.isdir(root):
+                log.warning("Movie root missing: %s", root)
+                continue
+            for movie_name in sorted(os.listdir(root)):
+                if movie_name.startswith((".", "@")):
+                    continue
+                movie_dir = os.path.join(root, movie_name)
+                if not os.path.isdir(movie_dir):
+                    continue
+                if _snapshot_unchanged(movie_dir, movie_dir):
+                    continue
+                stable_files = self._stable_files_in(movie_dir)
+                result = process_movie_folder(
+                    movie_dir, dry_run=self.dry_run,
+                    stable_files=stable_files, client=self.client)
+                if result is not None and not _has_still_copying(result):
+                    _record_snapshot(movie_dir, movie_dir)
 
 # -- event-driven watcher (the Docker default) ---------------------------
 
@@ -519,9 +654,11 @@ class EventWatcher:
     def __init__(self, client: TmdbClient | None = None,
                  roots: list[str] | None = None,
                  stable_seconds: float = DEFAULT_STABLE_SECONDS,
-                 dry_run: bool = False):
+                 dry_run: bool = False,
+                 movie_roots: list[str] | None = None):
         self.client = client
-        self.roots = roots or DEFAULT_ROOTS
+        self.roots = DEFAULT_ROOTS if roots is None else roots
+        self.movie_roots = [r.rstrip("/") for r in (movie_roots or [])]
         self.stable_seconds = stable_seconds
         self.dry_run = dry_run
         self._stop = threading.Event()
@@ -533,7 +670,8 @@ class EventWatcher:
         # Reuse the Watcher for per-file stability checks (and for
         # the manual one-shot `scan` command).
         self._poller = Watcher(client, roots, stable_seconds=stable_seconds,
-                               dry_run=dry_run)
+                               dry_run=dry_run,
+                               movie_roots=self.movie_roots)
 
     # -- watches --------------------------------------------------------
     def _add_watch(self, path: str) -> None:
@@ -662,6 +800,41 @@ class EventWatcher:
             # a new event (there may not be one).
             self._mark_dirty(season_dir)
 
+    def _movie_dir_for(self, path: str) -> str | None:
+        """The movie folder containing ``path``, or None.
+
+        A movie folder is a direct child of a movie root; an event
+        in it (or in a subfolder like Extras) processes the whole
+        folder.  The root itself returns None — loose files in a
+        root are ignored, same as show roots.
+        """
+        for root in self.movie_roots:
+            if path == root:
+                return None
+            prefix = root + "/"
+            if path.startswith(prefix):
+                rest = path[len(prefix):]
+                if not rest:
+                    return None
+                return os.path.join(root, rest.split("/")[0])
+        return None
+
+    def _process_movie_dir(self, movie_dir: str) -> None:
+        if not os.path.isdir(movie_dir):
+            return
+        if _snapshot_unchanged(movie_dir, movie_dir):
+            # Nothing changed since the last processed snapshot
+            # (e.g. orz's own rename) — nothing to do.
+            return
+        stable = self._poller._stable_files_in(movie_dir)
+        result = process_movie_folder(
+            movie_dir, dry_run=self.dry_run, stable_files=stable,
+            client=self.client)
+        if result is not None and not _has_still_copying(result):
+            _record_snapshot(movie_dir, movie_dir)
+        if _has_still_copying(result):
+            self._mark_dirty(movie_dir)
+
     def _process_dirty(self) -> None:
         now = time.monotonic()
         for path, due in list(self._dirty.items()):
@@ -671,7 +844,10 @@ class EventWatcher:
             if os.path.basename(path.rstrip("/")) == ".orz":
                 continue
             try:
-                if path in self.roots:
+                movie_dir = self._movie_dir_for(path)
+                if movie_dir is not None:
+                    self._process_movie_dir(movie_dir)
+                elif path in self.roots:
                     # A loose file directly in a watch root: orz
                     # ignores it (only show folders are processed),
                     # and a root never triggers a rescan.
@@ -690,15 +866,18 @@ class EventWatcher:
     # -- main loop ------------------------------------------------------
     def start(self) -> None:
         queued = max_queued_events()
+        watching = ", ".join(self.roots)
+        if self.movie_roots:
+            watching += " (movies: " + ", ".join(self.movie_roots) + ")"
         log.info("Watching %s (inotify, files stable after %ss, "
                  "event queue max %s)",
-                 ", ".join(self.roots), self.stable_seconds,
+                 watching, self.stable_seconds,
                  queued if queued is not None else "unknown")
         # Watches only — no startup scan, by design: files already
         # on disk are not touched until an event marks their
         # folder dirty.  (Run `orz scan` once to catch up files
         # that arrived while the container was down.)
-        for root in self.roots:
+        for root in self.roots + self.movie_roots:
             self._add_watch_recursive(root)
 
     def run_once(self, timeout: float | None = None) -> None:
@@ -741,11 +920,13 @@ class EventWatcher:
 
 def scan_once(roots: list[str], client: TmdbClient,
               stable: dict[str, tuple] | None = None,
-              dry_run: bool = False) -> dict[str, tuple]:
+              dry_run: bool = False,
+              movie_roots: list[str] | None = None) -> dict[str, tuple]:
     """One polling pass.  Prefer ``Watcher``; this is a thin wrapper
     kept for the one-shot ``scan`` command (it runs two passes so a
     single invocation actually processes stable folders)."""
-    watcher = Watcher(client, roots, dry_run=dry_run)
+    watcher = Watcher(client, roots, dry_run=dry_run,
+                      movie_roots=movie_roots)
     if stable is not None:
         watcher.dir_snaps = dict(stable)
     watcher.scan_once()
@@ -753,11 +934,13 @@ def scan_once(roots: list[str], client: TmdbClient,
 
 
 def watch(roots: list[str], client: TmdbClient,
-          dry_run: bool = False) -> None:
+          dry_run: bool = False,
+          movie_roots: list[str] | None = None) -> None:
     """Default entry point for ``orz watch`` (inotify only).
 
     Raises OSError when inotify is unavailable: there is no
     polling fallback by design — polling would rename files
     on a timer instead of on events.
     """
-    EventWatcher(client, roots, dry_run=dry_run).watch()
+    EventWatcher(client, roots, dry_run=dry_run,
+                 movie_roots=movie_roots).watch()
