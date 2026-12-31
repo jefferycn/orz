@@ -351,6 +351,17 @@ def rename_season_folder(season_dir: str, show_title: str, show_dir: str,
         # Never for a file that looks like a special / trailer /
         # extra: "Sp01", "30分钟前瞻PV", "Sherlock...Extras" are
         # not episodes, and gap-filling them invents one.
+        # Never for a subtitle-only group either: subtitles do not
+        # own episode slots, so every unnumbered subtitle computes
+        # the same gap episode — the first renames wrongly and the
+        # rest collide on its target (冰菓 .ass batch, 2026-12-31).
+        # An unnumbered subtitle pends instead of guessing.
+        if not group_has_video:
+            result.pending.append({
+                "file": video,
+                "reason": "no episode number in name "
+                          "(subtitle-only group, not gap-filled)"})
+            continue
         if looks_like_non_episode(video):
             result.pending.append({
                 "file": video,

@@ -208,7 +208,10 @@ def _clean(name: str, show_title: str | None) -> str:
     # Lone resolution-ish numbers that survived as ``1080`` / ``720``
     # (without the ``p``) are noise too.
     name = re.sub(r"\b(?:1080|720|2160|480)\b", " ", name)
-    return re.sub(r"[\s\-_\.]+", " ", name).strip()
+    # ``;`` / ``,`` glue numbers to the next token in some release
+    # names ("Hyouka. TV (2012) 01; BD_...") — they are separators,
+    # never part of a number.
+    return re.sub(r"[\s\-_\.;,]+", " ", name).strip()
 
 
 def parse_episode(filename: str, show_title: str | None = None) -> EpisodeGuess:
@@ -310,7 +313,7 @@ def _tokens(name: str) -> list[str]:
     character-level: ``01`` / ``02`` share the character ``0``,
     but they are different tokens."""
     stem = strip_lang_suffix(name)
-    return [t for t in re.split(r"[\s\-_\.\[\]\(\)]+", stem) if t]
+    return [t for t in re.split(r"[\s\-_\.\[\]\(\);,]+", stem) if t]
 
 
 def _season_from_tokens(tokens: list[str]) -> int | None:
